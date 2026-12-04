@@ -1,0 +1,7 @@
+*
+!.gitignore
+!README.md
+!run_pipeline.py
+!alpha_engine_host.py
+!setup.ps1
+!test_priority.py
