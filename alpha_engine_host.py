@@ -88,6 +88,13 @@ def pause_seconds(header):
         return max(1, (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds())
 
 
+class PollUnavailable(Exception):
+    def __init__(self, status, retry_after):
+        self.status = status
+        self.retry_after = retry_after
+        super().__init__(f"Simulation result HTTP {status}")
+
+
 class LaunchLimited(Deferred):
     def __init__(self, delay):
         self.delay = delay
@@ -137,6 +144,8 @@ class Brain:
         while True:
             r = self.session.request(method, urljoin(API, path), params=params, timeout=45,
                                      allow_redirects=False)
+            if method == "GET" and path.startswith("/simulations/") and r.status_code in (404, 500):
+                raise PollUnavailable(r.status_code, pause_seconds(r.headers.get("Retry-After")))
             if path.startswith("/simulations/") and r.status_code in (200, 202) and r.content.strip():
                 data = r.json()
                 if data.get("alpha") or data.get("status") in ("ERROR", "FAIL", "CANCELLED"):
@@ -281,7 +290,7 @@ class Ledger:
                 for owner in reservations:
                     if owner and owner[0]!=row["experiment"]:
                         last=self.db.execute("SELECT max(c.seq) FROM completions c JOIN runs r ON r.key=c.key WHERE json_extract(r.record,'$.experiment')=?",(owner[0],)).fetchone()[0]
-                        live=self.db.execute("SELECT 1 FROM runs WHERE json_extract(record,'$.experiment')=? AND json_extract(record,'$.state') IN ('Ready','Simulating','Launch unconfirmed') LIMIT 1",(owner[0],)).fetchone()
+                        live=self.db.execute("SELECT 1 FROM runs WHERE json_extract(record,'$.experiment')=? AND json_extract(record,'$.state') IN ('Ready','Simulating','Launch unconfirmed','Result unavailable') LIMIT 1",(owner[0],)).fetchone()
                         seq=self.db.execute("SELECT coalesce(max(seq),0) FROM completions").fetchone()[0]
                         if live or (last is not None and seq-last<800): break
                 else:
@@ -323,7 +332,23 @@ def simulate(brain,ledger,row,*,launch_only=False):
             ledger.save(row)
         if launch_only: return
         if not row.get("alpha"):
-            row["alpha"] = brain.finish(row["location"])
+            try:
+                row["alpha"] = brain.finish(row["location"])
+            except PollUnavailable as exc:
+                failures = row.get("poll_failures", 0) + 1
+                delay = min(3600, 30 * 2 ** min(failures - 1, 7))
+                if failures >= 3:
+                    row["state"] = "Result unavailable"
+                    delay = max(900, delay)
+                delay = max(delay, exc.retry_after)
+                row.update(poll_failures=failures, poll_after=time.time() + delay,
+                           note=f"Result HTTP {exc.status} on poll {failures}. Retry in {delay:g}s.")
+                ledger.save(row)
+                logging.getLogger("overnight").warning("%s %s", row["key"][:10], row["note"])
+                return
+            if row.pop("poll_failures", None):
+                row.pop("poll_after", None)
+                row.pop("note", None)
             logging.getLogger("overnight").info("BRAIN completed %s",row["key"][:10])
             row["completed_utc"] = datetime.now(timezone.utc).isoformat()
             row["state"] = "Checking"
@@ -1105,6 +1130,8 @@ def claim_work(db,role,claims,retry_at,parallel):
     now=time.monotonic()
     if role=="simulate":
         states=["Simulating"]
+    elif role=="recover":
+        states=["Result unavailable"]
     elif role=="launch":
         states=["Ready"]
     elif role=="review":
@@ -1114,8 +1141,9 @@ def claim_work(db,role,claims,retry_at,parallel):
     placeholders=','.join('?' for _ in states)
     priority="CASE WHEN EXISTS(SELECT 1 FROM qip_requests q WHERE q.key=runs.key) THEN 0 ELSE 1 END," if role=="launch" else ""
     query=f"""SELECT key,record FROM runs WHERE json_extract(record,'$.state') IN ({placeholders})
+               AND COALESCE(json_extract(record,'$.poll_after'),0)<=?
                ORDER BY {priority} CASE json_extract(record,'$.state') WHEN 'Simulating' THEN 0 WHEN 'Checking' THEN 0 ELSE 1 END,rowid"""
-    for key,record in db.db.execute(query,states):
+    for key,record in db.db.execute(query,[*states,time.time()]):
         if key not in claims and now>=retry_at.get(key,0): return json.loads(record)
 
 
@@ -1130,7 +1158,7 @@ def progress(db,parallel):
     return (f"ASI completed last 60m {counts[0]}/300 | today IST {counts[1]}/2000 | confirmed today {counts[2]}/1 | "
             f"ready candidates {waiting} | distinct ready ideas {db.ready_ideas()} (reserve 1000) | accepted awaiting result {db.count_state('Simulating')}/{parallel} | "
             f"pending checks {db.count_state('Checking')+db.count_state('Pending checks')} | awaiting review {db.count_state('Review queued')} | "
-            f"unconfirmed launches {db.count_state('Launch unconfirmed')}")
+            f"unconfirmed launches {db.count_state('Launch unconfirmed')} | awaiting recovery {db.count_state('Result unavailable')}")
 
 
 def summary(row):
@@ -1248,7 +1276,7 @@ def run(cfg,parallel,qip_worker=None):
                     stop.wait(0.5 if role=="launch" else 2)
                     continue
                 stage(name,role)
-                if role in ("launch","simulate"):
+                if role in ("launch","simulate","recover"):
                     simulate(brain,db,held,launch_only=role=="launch")
                     if role=="launch" and held.get("location"): pacer.accepted(active)
                     if held["state"]=="Rejected" and held.get("lane")!="qip":
@@ -1290,8 +1318,8 @@ def run(cfg,parallel,qip_worker=None):
     last_export=time.monotonic()
     last_report=0
     warned=0
-    with ThreadPoolExecutor(max_workers=parallel+11+int(qip_worker is not None)) as pool:
-        jobs=[pool.submit(worker,role,i) for role,count in (("prepare",4),("launch",1),("simulate",parallel),("check",4),("review",2)) for i in range(count)]
+    with ThreadPoolExecutor(max_workers=parallel+12+int(qip_worker is not None)) as pool:
+        jobs=[pool.submit(worker,role,i) for role,count in (("prepare",4),("launch",1),("simulate",parallel),("recover",1),("check",4),("review",2)) for i in range(count)]
         if qip_worker is not None:
             jobs.append(pool.submit(qip_worker,login,stop))
         try:
